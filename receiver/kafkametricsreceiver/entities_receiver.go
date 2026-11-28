@@ -64,6 +64,8 @@ var (
 	clusterStartingConfigs = []string{
 		"num.partitions", "default.replication.factor", "min.insync.replicas", "log.retention.hours",
 		"log.retention.bytes", "auto.create.topics.enable", "unclean.leader.election.enable",
+		"offsets.topic.replication.factor", "auto.leader.rebalance.enable", "leader.imbalance.per.broker.percentage",
+		"controlled.shutdown.enable", "message.max.bytes", "replica.fetch.max.bytes",
 	}
 	curatedTopicConfigs = []string{
 		"cleanup.policy", "retention.ms", "retention.bytes", "min.insync.replicas", "max.message.bytes",

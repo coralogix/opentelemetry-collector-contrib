@@ -291,6 +291,7 @@ func TestEntities_ClusterCarriesTheSettingsBrokersStartFrom(t *testing.T) {
 		assert.Equal(t, brokerValues[k], v, "the cluster reports a broker's own value for %q", k)
 	}
 	assert.Positive(t, found)
+	assert.Contains(t, cluster.attrs, "kafka.broker.config.message.max.bytes")
 }
 
 func TestTopicID_PrintsKafkasFormatAndSkipsTheZeroID(t *testing.T) {
