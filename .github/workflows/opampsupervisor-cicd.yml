@@ -35,7 +35,6 @@ jobs:
       - uses: ./.github/actions/setup-go-tools
         with:
           go-version: oldstable
-          install-tools: "false"
       - name: Run opampsupervisor tests (non-e2e)
         run: |
           cd cmd/opampsupervisor
@@ -50,7 +49,6 @@ jobs:
       - uses: ./.github/actions/setup-go-tools
         with:
           go-version: oldstable
-          install-tools: "false"
       - name: Generate otelcontribcol files
         run: make genotelcontribcol
       - name: Build Collector
@@ -72,7 +70,6 @@ jobs:
       - uses: ./.github/actions/setup-go-tools
         with:
           go-version: oldstable
-          install-tools: "false"
       - name: Determine image tag
         id: metadata
         run: |
