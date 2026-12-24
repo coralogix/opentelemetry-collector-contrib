@@ -2220,11 +2220,7 @@ func TestExplainQueryLogsRepair(t *testing.T) {
 			}
 			require.Len(t, entries, 1)
 			assert.Equal(t, zapcore.DebugLevel, entries[0].Level)
-			assert.Equal(t, map[string]any{
-				"queryID":         "40001",
-				"normalizedQuery": tc.query,
-				"preparedQuery":   tc.preparedQuery,
-			}, entries[0].ContextMap())
+			assert.Equal(t, map[string]any{"queryID": "40001"}, entries[0].ContextMap())
 		})
 	}
 }

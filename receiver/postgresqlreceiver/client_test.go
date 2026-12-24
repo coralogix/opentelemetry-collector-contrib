@@ -5,12 +5,17 @@ package postgresqlreceiver
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	conventions "go.opentelemetry.io/otel/semconv/v1.43.0"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestQuoteDatabaseList(t *testing.T) {
@@ -895,4 +900,60 @@ func TestGetIndexStatsRowsErr(t *testing.T) {
 	require.ErrorIs(t, err, iterErr)
 	assert.Len(t, stats, 1)
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+const cutQueryValue = "john@example.com"
+
+// A query cut by track_activity_query_size: the obfuscator fails on the unterminated string.
+var cutQuery = "SELECT * FROM users WHERE email = '" + cutQueryValue
+
+func assertNoQueryTextLogged(t *testing.T, logs *observer.ObservedLogs) {
+	t.Helper()
+	for _, entry := range logs.All() {
+		assert.NotContains(t, entry.Message, cutQueryValue)
+		for key, value := range entry.ContextMap() {
+			assert.NotContains(t, fmt.Sprint(value), cutQueryValue, "field %q", key)
+		}
+	}
+}
+
+func TestGetQuerySamplesObfuscationFailureLogsQueryIDOnly(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	mock.ExpectQuery("pg_stat_activity").WillReturnRows(
+		sqlmock.NewRows([]string{querySampleColumnQuery, querySampleColumnQueryID}).AddRow(cutQuery, "42"))
+	core, logs := observer.New(zapcore.DebugLevel)
+	client := &postgreSQLClient{client: db, closeFn: func() error { return nil }}
+
+	samples, _, err := client.getQuerySamples(t.Context(), 10, 0, nil, zap.New(core))
+
+	require.NoError(t, err)
+	require.Len(t, samples, 1)
+	assert.Empty(t, samples[0][string(conventions.DBQueryTextKey)])
+	failures := logs.FilterMessage("failed to obfuscate query").All()
+	require.Len(t, failures, 1)
+	assert.Equal(t, zapcore.DebugLevel, failures[0].Level)
+	assert.Equal(t, "42", failures[0].ContextMap()["queryID"])
+	assertNoQueryTextLogged(t, logs)
+}
+
+func TestGetTopQueryObfuscationFailureLogsQueryIDOnly(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	mock.ExpectQuery("pg_stat_statements").WillReturnRows(
+		sqlmock.NewRows([]string{"query", queryidColumnName, "datname"}).AddRow(cutQuery, "42", "orders"))
+	core, logs := observer.New(zapcore.DebugLevel)
+	client := &postgreSQLClient{client: db, closeFn: func() error { return nil }}
+
+	queries, err := client.getTopQuery(t.Context(), 10, nil, true, false, TopQueryCandidateOrderCalls, zap.New(core))
+
+	require.NoError(t, err)
+	require.Len(t, queries, 1)
+	assert.Empty(t, queries[0][string(conventions.DBQueryTextKey)])
+	failures := logs.FilterMessage("failed to obfuscate query").All()
+	require.Len(t, failures, 1)
+	assert.Equal(t, "42", failures[0].ContextMap()["queryID"])
+	assertNoQueryTextLogged(t, logs)
 }

@@ -367,10 +367,7 @@ func (c *postgreSQLClient) explainQuery(ctx context.Context, query, queryID stri
 	}
 
 	if repaired := repairNormalizedQuery(query); repaired != query {
-		logger.Debug("repaired normalized query before EXPLAIN",
-			zap.String("queryID", queryID),
-			zap.String("normalizedQuery", query),
-			zap.String("preparedQuery", repaired))
+		logger.Debug("repaired normalized query before EXPLAIN", zap.String("queryID", queryID))
 		query = repaired
 	}
 
@@ -398,8 +395,7 @@ func (c *postgreSQLClient) explainQuery(ctx context.Context, query, queryID stri
 
 	prepareDb := sqlquery.NewDbClient(sqlquery.ConnWrapper{Conn: conn}, setPlanCacheMode+prepareStatement, logger, sqlquery.TelemetryConfig{})
 	if _, err = prepareDb.QueryRows(ctx); err != nil {
-		// A syntax error's character position refers to the repaired text, not the caller's.
-		logger.Error("failed to prepare statement for EXPLAIN", zap.Error(err), zap.String("queryID", queryID), zap.String("preparedQuery", query))
+		logger.Error("failed to prepare statement for EXPLAIN", zap.Error(err), zap.String("queryID", queryID))
 		return "", err
 	}
 
@@ -1630,7 +1626,7 @@ func (c *postgreSQLClient) getQuerySamples(ctx context.Context, limit int64, new
 		// TODO: check if the query is truncated.
 		obfuscated, err := obfuscateSQL(row[querySampleColumnQuery])
 		if err != nil {
-			logger.Warn("failed to obfuscate query", zap.String("query", row[querySampleColumnQuery]))
+			logger.Debug("failed to obfuscate query", zap.Error(err), zap.String("queryID", row[querySampleColumnQueryID]))
 			obfuscated = ""
 		}
 		currentAttributes[dbAttributePrefix+querySampleColumnPID] = pid
@@ -1822,7 +1818,7 @@ func (c *postgreSQLClient) getTopQuery(ctx context.Context, limit int64, exclude
 				// Raw query is already stored separately for EXPLAIN
 				val, err = obfuscateSQL(row[col])
 				if err != nil {
-					logger.Error("failed to obfuscate query", zap.String("query", row[col]))
+					logger.Error("failed to obfuscate query", zap.Error(err), zap.String("queryID", row[queryidColumnName]))
 					val = ""
 				}
 			default:
