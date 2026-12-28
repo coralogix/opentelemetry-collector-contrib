@@ -69,6 +69,10 @@ The following settings are optional for both transports:
 - `agent_description`: Setting that modifies the agent description reported to the OpAMP server.
   - `include_resource_attributes`: Copy the Collector's resource attributes into the set of non-identifying attributes in the agent description.
   - `non_identifying_attributes`: A map of key value pairs that will be added to the [non-identifying attributes](https://github.com/open-telemetry/opamp-spec/blob/main/specification.md#agentdescriptionnon_identifying_attributes) reported to the OpAMP server. If an attribute collides with the default non-identifying attributes that are automatically added, the ones specified here take precedence.
+  - `cloud_metadata`: Discover cloud environment metadata at runtime and report it as non-identifying attributes, so OpAMP servers can select agents by it. Disabled when unset. See [Cloud metadata](#cloud-metadata).
+    - `detectors`: Resource detectors to run, in order. Supported values: `ec2`, `ecs`, `azure`, `gcp`. Required.
+    - `refresh_interval`: How often the metadata is re-read. When it changes, an updated agent description is sent. Must be at least 30 seconds. Defaults to 5 minutes.
+    - `ec2::tags`, `azure::tags`: Regular expressions selecting which instance tag keys to report, as `ec2.tag.<key>` and `azure.tag.<key>`. No tags are reported when empty.
 - `ppid`: An optional process ID to monitor. When this process is no longer running, the extension will emit a fatal error, causing the collector to exit. This is meant to be set by the Supervisor or some other parent process, and should not be configured manually.
 - `ppid_poll_interval`: The poll interval between check for whether `ppid` is still alive or not. Defaults to 5 seconds.
 
@@ -81,6 +85,44 @@ extensions:
       ws:
         endpoint: wss://127.0.0.1:4320/v1/opamp
 ```
+
+### Cloud metadata
+
+`agent_description::cloud_metadata` runs the [OpenTelemetry Go resource detectors](https://github.com/open-telemetry/opentelemetry-go-contrib/tree/main/detectors) and adds their attributes to the non-identifying attributes of the agent description. Attributes use the OpenTelemetry semantic convention names, the same ones the `resourcedetection` processor adds to telemetry, for example `cloud.provider`, `cloud.platform`, `cloud.region`, `cloud.availability_zone`, `cloud.account.id`, `host.id` and `host.type`. Selected instance tags are reported as `ec2.tag.<key>` or `azure.tag.<key>`.
+
+``` yaml
+extensions:
+  opamp:
+    server:
+      ws:
+        endpoint: wss://127.0.0.1:4320/v1/opamp
+    agent_description:
+      cloud_metadata:
+        detectors: [ec2, ecs, azure, gcp]
+        refresh_interval: 5m
+        ec2:
+          tags: ["^Name$", "^Environment$"]
+```
+
+Behavior:
+
+- Detectors for a platform the Collector is not running on report nothing, so the same configuration can be used everywhere. Their errors are logged at debug level only.
+- Detectors run in parallel with a timeout of 3 seconds each. The first detection happens when the extension starts, before the agent description is first reported, so startup waits at most about 4 seconds for unavailable metadata, even if a detector does not respect its timeout.
+- The metadata is re-read every `refresh_interval`. When it changes, for example when an instance tag is edited or removed, an updated agent description is sent without restarting the Collector. If it can't be sent, it is retried on the next refresh.
+- A temporary metadata outage does not change the agent description: when a detector that returned attributes before fails, returns nothing, or returns only part of its attributes, the last known values are kept and a warning is logged.
+- Discovered attributes never replace the extension's built-in attributes (such as `host.name` and `os.type`) or attributes set in `non_identifying_attributes`. They do replace resource attributes copied by `include_resource_attributes`, for example a `cloud.region` set in `service::telemetry::resource`.
+- EC2 tags are read from the instance metadata service, which requires [instance metadata tags](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/work-with-tags-in-IMDS.html) to be enabled on the instance. If it is disabled from the start, no `ec2.tag.*` attributes are reported. If it is disabled later, the last known tags are kept and a warning is logged, so agents don't silently stop matching tag-based selectors. A tag that is removed while tags can still be read is dropped on the next refresh.
+- When the extension is managed by the OpAMP Supervisor, the Supervisor's bootstrap run does not use the Collector's configuration, so cloud metadata is reported once the Collector itself has started.
+
+#### Data sent to the OpAMP server
+
+All discovered attributes are sent to the OpAMP server and may be logged at debug level. Besides the selected tags, this includes:
+
+- `ec2`: `cloud.account.id`, `cloud.region`, `cloud.availability_zone`, `host.id`, `host.type`, `host.image.id`.
+- `azure`: `cloud.account.id` (the subscription ID), `cloud.resource_id`, `azure.resource_group.name`, `host.id`.
+- `gcp`, `ecs`: the project, cluster, task and container identifiers their detectors report.
+
+Tag values often hold owner names, emails, cost centers or internal host names. Select only the tags needed for agent selection, with anchored regular expressions such as `^Environment$`, rather than broad ones such as `.*`.
 
 ## Custom Messages
 

@@ -1,0 +1,11 @@
+server:
+  ws:
+    endpoint: wss://127.0.0.1:4320/v1/opamp
+agent_description:
+  cloud_metadata:
+    detectors: [ec2, azure]
+    refresh_interval: 1m
+    ec2:
+      tags: ["^Name$", "^Environment$"]
+    azure:
+      tags: ["^team$"]

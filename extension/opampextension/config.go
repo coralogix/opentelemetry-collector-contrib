@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"runtime"
+	"slices"
 	"time"
 
 	"github.com/open-telemetry/opamp-go/client"
@@ -80,6 +82,75 @@ type AgentDescription struct {
 	// IncludeResourceAttributes determines whether the agent should copy its resource attributes
 	// to the non identifying attributes. (default: false)
 	IncludeResourceAttributes bool `mapstructure:"include_resource_attributes"`
+	// CloudMetadata configures runtime discovery of cloud instance metadata (such as
+	// EC2 instance tags) that is reported as non identifying attributes, so OpAMP
+	// servers can select agents by it. Disabled when unset.
+	CloudMetadata *CloudMetadata `mapstructure:"cloud_metadata"`
+}
+
+// CloudMetadata configures runtime discovery of cloud environment metadata
+// using the OpenTelemetry Go SDK resource detectors, so that OpAMP servers can
+// select agents by it.
+type CloudMetadata struct {
+	// Detectors lists the resource detectors to run, in order. Supported values:
+	// "ec2", "ecs", "azure", "gcp". Attributes use OpenTelemetry semantic
+	// convention names (cloud.provider, cloud.region, host.id, ...), the same as
+	// the resourcedetection processor. Later detectors win on conflicts.
+	Detectors []string `mapstructure:"detectors"`
+	// RefreshInterval is how often the metadata is re-read. When the discovered
+	// attributes change, an updated agent description is sent. Must be at least
+	// 30s. (default: 5m)
+	RefreshInterval time.Duration `mapstructure:"refresh_interval"`
+	// EC2 configures the "ec2" detector.
+	EC2 TagsMetadata `mapstructure:"ec2"`
+	// Azure configures the "azure" detector.
+	Azure TagsMetadata `mapstructure:"azure"`
+}
+
+// TagsMetadata selects which instance tags a detector reports.
+type TagsMetadata struct {
+	// Tags is a list of regular expressions matching the tag keys to report, as
+	// `ec2.tag.<key>` or `azure.tag.<key>`. Use "^Name$" for the EC2 instance
+	// name. No tags are reported when empty.
+	Tags []string `mapstructure:"tags"`
+}
+
+var supportedCloudMetadataDetectors = []string{"ec2", "ecs", "azure", "gcp"}
+
+// minCloudMetadataRefreshInterval keeps the metadata services from being
+// queried more often than needed.
+const minCloudMetadataRefreshInterval = 30 * time.Second
+
+// Validate checks the cloud metadata configuration.
+func (c *CloudMetadata) Validate() error {
+	if c == nil {
+		return nil
+	}
+	if len(c.Detectors) == 0 {
+		return errors.New("cloud_metadata::detectors must list at least one detector")
+	}
+	for i, name := range c.Detectors {
+		if !slices.Contains(supportedCloudMetadataDetectors, name) {
+			return fmt.Errorf("cloud_metadata::detectors: unsupported detector %q (supported: %v)", name, supportedCloudMetadataDetectors)
+		}
+		if slices.Contains(c.Detectors[:i], name) {
+			return fmt.Errorf("cloud_metadata::detectors: detector %q is listed more than once", name)
+		}
+	}
+	if c.RefreshInterval < 0 {
+		return errors.New("cloud_metadata::refresh_interval must not be negative")
+	}
+	if c.RefreshInterval != 0 && c.RefreshInterval < minCloudMetadataRefreshInterval {
+		return fmt.Errorf("cloud_metadata::refresh_interval must be at least %s", minCloudMetadataRefreshInterval)
+	}
+	for section, tags := range map[string][]string{"ec2": c.EC2.Tags, "azure": c.Azure.Tags} {
+		for _, expr := range tags {
+			if _, err := regexp.Compile(expr); err != nil {
+				return fmt.Errorf("cloud_metadata::%s::tags: invalid regular expression %q: %w", section, expr, err)
+			}
+		}
+	}
+	return nil
 }
 
 type Capabilities struct {

@@ -88,7 +88,15 @@ type opampAgent struct {
 
 	capabilities Capabilities
 
-	agentDescription    *protobufs.AgentDescription
+	agentDescription *protobufs.AgentDescription
+	// descriptionMu guards agentDescription and cloudAttrs once the cloud
+	// metadata refresh loop is running.
+	descriptionMu sync.Mutex
+	cloudMetadata *cloudMetadataDetector
+	cloudAttrs    map[string]string
+	// cloudMetadataWg tracks the cloud metadata refresh loop, so Shutdown can
+	// wait for it before stopping the OpAMP client.
+	cloudMetadataWg     sync.WaitGroup
 	availableComponents *protobufs.AvailableComponents
 
 	opampClient client.OpAMPClient
@@ -177,12 +185,23 @@ func (o *opampAgent) Start(ctx context.Context, host component.Host) error {
 		}
 	}
 
-	if err := o.createAgentDescription(); err != nil {
+	if o.cloudMetadata != nil {
+		// Detect once before the first description is sent, so the agent doesn't
+		// briefly report itself without the attributes configuration groups may
+		// select on. Detectors run in parallel with a short timeout each, which
+		// bounds the startup delay; unavailable metadata is skipped (best effort).
+		if attrs, changed := o.detectCloudMetadata(ctx); changed {
+			o.cloudAttrs = attrs
+		}
+	}
+
+	if err := o.updateAgentDescription(); err != nil {
 		return err
 	}
 
-	if err := o.opampClient.SetAgentDescription(o.agentDescription); err != nil {
-		return err
+	if o.cloudMetadata != nil {
+		o.cloudMetadataWg.Add(1)
+		go o.runCloudMetadataRefresh(o.lifetimeCtx)
 	}
 
 	if mi, ok := host.(hostcapabilities.ModuleInfo); ok {
@@ -219,6 +238,9 @@ func (o *opampAgent) Shutdown(ctx context.Context) error {
 		o.lifetimeCtxCancel()
 	}
 
+	// The refresh loop may call the OpAMP client, so it must be done before
+	// the client is stopped.
+	o.cloudMetadataWg.Wait()
 	o.statusSubscriptionWg.Wait()
 	o.componentHealthWg.Wait()
 	if o.componentStatusCh != nil {
@@ -358,6 +380,11 @@ func newOpampAgent(cfg *Config, set extension.Settings) (*opampAgent, error) {
 		return true
 	})
 
+	cloudMetadata, err := newCloudMetadataDetector(cfg.AgentDescription.CloudMetadata)
+	if err != nil {
+		return nil, err
+	}
+
 	opampClient := cfg.Server.GetClient(set.Logger)
 	agent := &opampAgent{
 		cfg:                      cfg,
@@ -370,6 +397,7 @@ func newOpampAgent(cfg *Config, set extension.Settings) (*opampAgent, error) {
 		reportsRawConfig:         cfg.ReportsRawConfig,
 		opampClient:              opampClient,
 		resourceAttrs:            resourceAttrs,
+		cloudMetadata:            cloudMetadata,
 		statusSubscriptionWg:     &sync.WaitGroup{},
 		componentHealthWg:        &sync.WaitGroup{},
 		readyCh:                  make(chan struct{}),
@@ -408,6 +436,35 @@ func stringKeyValue(key, value string) *protobufs.KeyValue {
 	}
 }
 
+// updateAgentDescription rebuilds the agent description and hands it to the
+// OpAMP client, which reports it to the server.
+func (o *opampAgent) updateAgentDescription() error {
+	o.descriptionMu.Lock()
+	defer o.descriptionMu.Unlock()
+	if err := o.createAgentDescription(); err != nil {
+		return err
+	}
+	return o.opampClient.SetAgentDescription(o.agentDescription)
+}
+
+// setCloudAttributes reports the given cloud metadata attributes. They are only
+// kept when the updated description was handed to the OpAMP client; otherwise
+// the previous attributes are restored, so the next refresh retries.
+func (o *opampAgent) setCloudAttributes(attrs map[string]string) error {
+	o.descriptionMu.Lock()
+	defer o.descriptionMu.Unlock()
+	previousAttrs, previousDescription := o.cloudAttrs, o.agentDescription
+	o.cloudAttrs = attrs
+	err := o.createAgentDescription()
+	if err == nil {
+		err = o.opampClient.SetAgentDescription(o.agentDescription)
+	}
+	if err != nil {
+		o.cloudAttrs, o.agentDescription = previousAttrs, previousDescription
+	}
+	return err
+}
+
 func (o *opampAgent) createAgentDescription() error {
 	hostname, err := os.Hostname()
 	if err != nil {
@@ -429,6 +486,8 @@ func (o *opampAgent) createAgentDescription() error {
 	nonIdentifyingAttributeMap[string(conventions.HostNameKey)] = hostname
 	nonIdentifyingAttributeMap[string(conventions.OSDescriptionKey)] = description
 
+	builtInAttributes := maps.Clone(nonIdentifyingAttributeMap)
+
 	maps.Copy(nonIdentifyingAttributeMap, o.cfg.AgentDescription.NonIdentifyingAttributes)
 	if o.cfg.AgentDescription.IncludeResourceAttributes {
 		for k, v := range o.resourceAttrs {
@@ -438,6 +497,20 @@ func (o *opampAgent) createAgentDescription() error {
 			}
 			nonIdentifyingAttributeMap[k] = v
 		}
+	}
+
+	// Discovered cloud metadata is applied after the resource attributes, which
+	// may hold an older copy of it (the Supervisor copies reported attributes
+	// into the Collector's resource), but it never replaces built-in or
+	// explicitly configured attributes, so existing selectors keep matching.
+	for k, v := range o.cloudAttrs {
+		if _, ok := builtInAttributes[k]; ok {
+			continue
+		}
+		if _, ok := o.cfg.AgentDescription.NonIdentifyingAttributes[k]; ok {
+			continue
+		}
+		nonIdentifyingAttributeMap[k] = v
 	}
 
 	// Sort the non identifying attributes to give them a stable order for tests

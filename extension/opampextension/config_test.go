@@ -49,6 +49,21 @@ func TestUnmarshalConfig(t *testing.T) {
 		}, cfg)
 }
 
+func TestUnmarshalCloudMetadataConfig(t *testing.T) {
+	cm, err := confmaptest.LoadConf(filepath.Join("testdata", "config_cloud_metadata.yaml"))
+	require.NoError(t, err)
+	cfg := NewFactory().CreateDefaultConfig().(*Config)
+	require.NoError(t, cm.Unmarshal(cfg))
+
+	assert.Equal(t, &CloudMetadata{
+		Detectors:       []string{"ec2", "azure"},
+		RefreshInterval: time.Minute,
+		EC2:             TagsMetadata{Tags: []string{"^Name$", "^Environment$"}},
+		Azure:           TagsMetadata{Tags: []string{"^team$"}},
+	}, cfg.AgentDescription.CloudMetadata)
+	assert.NoError(t, cfg.AgentDescription.CloudMetadata.Validate())
+}
+
 func TestUnmarshalHttpConfig(t *testing.T) {
 	cm, err := confmaptest.LoadConf(filepath.Join("testdata", "config_http.yaml"))
 	require.NoError(t, err)
