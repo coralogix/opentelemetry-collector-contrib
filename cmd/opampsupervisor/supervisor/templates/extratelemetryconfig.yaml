@@ -13,7 +13,7 @@ service:
       {{- if .ResourceAttributes}}
       attributes:
       {{- range .ResourceAttributes}}
-        - name: {{.Name}}
-          value: "{{.Value}}"
+        - name: {{yamlString .Name}}
+          value: {{yamlString .Value}}
       {{- end}}
       {{- end}}

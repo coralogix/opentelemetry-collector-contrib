@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	_ "embed"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -520,7 +521,7 @@ func (s *Supervisor) createTemplates() error {
 	if s.noopPipelineTemplate, err = template.New("nooppipeline").Parse(noopPipelineTpl); err != nil {
 		return err
 	}
-	if s.extraTelemetryConfigTemplate, err = template.New("extratelemetryconfig").Parse(extraConfigTpl); err != nil {
+	if s.extraTelemetryConfigTemplate, err = template.New("extratelemetryconfig").Funcs(template.FuncMap{"yamlString": yamlString}).Parse(extraConfigTpl); err != nil {
 		return err
 	}
 	if s.opampextensionTemplate, err = template.New("opampextension").Parse(opampextensionTpl); err != nil {
@@ -1456,6 +1457,18 @@ func (s *Supervisor) composeOpAMPExtensionConfigForPort(port int) []byte {
 }
 
 type configComposer func() []byte
+
+// yamlString returns s as a quoted YAML string that the Collector reads back as
+// exactly s. JSON strings are valid YAML, so JSON encoding handles quotes,
+// backslashes and control characters. "$" is doubled so that the Collector
+// doesn't expand references such as ${env:FOO} in reported attributes.
+func yamlString(s string) (string, error) {
+	b, err := json.Marshal(strings.ReplaceAll(s, "$", "$$"))
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
 
 type resourceAttributeTemplateValue struct {
 	Name  string

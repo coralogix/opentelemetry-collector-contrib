@@ -1,0 +1,12 @@
+change_type: bug_fix
+
+component: cmd/opampsupervisor
+
+note: Escape agent description attributes when writing them to the Collector's resource attributes configuration.
+
+issues: [60]
+
+subtext: |
+  Attribute names or values with quotes or backslashes produced an invalid configuration, and `${...}` references in them were expanded by the Collector.
+
+change_logs: [user]
