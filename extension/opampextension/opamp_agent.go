@@ -385,6 +385,10 @@ func newOpampAgent(cfg *Config, set extension.Settings) (*opampAgent, error) {
 		return nil, err
 	}
 
+	if cloudMetadata != nil && cfg.AgentDescription.IncludeResourceAttributes {
+		cloudMetadata.seedTags(resourceAttrs)
+	}
+
 	opampClient := cfg.Server.GetClient(set.Logger)
 	agent := &opampAgent{
 		cfg:                      cfg,
@@ -493,6 +497,11 @@ func (o *opampAgent) createAgentDescription() error {
 		for k, v := range o.resourceAttrs {
 			// skip the attributes that are being used in the identifying attributes.
 			if _, ok := identifyingAttributes[k]; ok {
+				continue
+			}
+			// skip tags that are discovered at runtime: a copy in the resource
+			// may be of a tag that was removed. See seedTags.
+			if o.cloudMetadata.ownsAttribute(k) {
 				continue
 			}
 			nonIdentifyingAttributeMap[k] = v

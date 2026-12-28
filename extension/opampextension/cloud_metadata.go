@@ -32,7 +32,13 @@ const (
 	// a detection waits, in case a detector doesn't respect its context.
 	cloudMetadataWaitGrace = time.Second
 
-	ec2TagPrefix = "ec2.tag."
+	// cloudMetadataInitialRetryInterval is the first delay before detecting again
+	// when nothing was detected yet, e.g. because the metadata service wasn't
+	// ready at boot. It doubles on each retry, up to the refresh interval.
+	cloudMetadataInitialRetryInterval = 10 * time.Second
+
+	ec2TagPrefix   = "ec2.tag."
+	azureTagPrefix = "azure.tag."
 )
 
 type namedDetector struct {
@@ -48,6 +54,11 @@ type cloudMetadataDetector struct {
 	waitGrace       time.Duration
 	detectors       []namedDetector
 	lastKnown       map[string]map[string]string
+	// detected is set once any detector has returned attributes.
+	detected bool
+	// tagPatterns holds the selected tag keys of each configured detector that
+	// supports tags, by tag attribute prefix.
+	tagPatterns map[string][]*regexp.Regexp
 	// ec2TagsAvailable checks whether EC2 instance tags can be read from IMDS.
 	// Set only when EC2 tags are configured.
 	ec2TagsAvailable func(context.Context) error
@@ -62,6 +73,7 @@ func newCloudMetadataDetector(cfg *CloudMetadata) (*cloudMetadataDetector, error
 		detectorTimeout: cloudMetadataDetectorTimeout,
 		waitGrace:       cloudMetadataWaitGrace,
 		lastKnown:       map[string]map[string]string{},
+		tagPatterns:     map[string][]*regexp.Regexp{},
 	}
 	if d.refreshInterval == 0 {
 		d.refreshInterval = defaultCloudMetadataRefreshInterval
@@ -80,6 +92,7 @@ func newCloudMetadataDetector(cfg *CloudMetadata) (*cloudMetadataDetector, error
 		var det resource.Detector
 		switch name {
 		case "ec2":
+			d.tagPatterns[ec2TagPrefix] = ec2Tags
 			var opts []ec2detector.Option
 			if len(ec2Tags) > 0 {
 				opts = append(opts, ec2detector.WithIMDSTags(ec2Tags...))
@@ -89,6 +102,7 @@ func newCloudMetadataDetector(cfg *CloudMetadata) (*cloudMetadataDetector, error
 		case "ecs":
 			det = ecsdetector.NewResourceDetector()
 		case "azure":
+			d.tagPatterns[azureTagPrefix] = azureTags
 			var opts []azurevm.Option
 			if len(azureTags) > 0 {
 				opts = append(opts, azurevm.WithTagKeyFilter(func(key string) bool { return matchesAny(azureTags, key) }))
@@ -102,6 +116,39 @@ func newCloudMetadataDetector(cfg *CloudMetadata) (*cloudMetadataDetector, error
 		d.detectors = append(d.detectors, namedDetector{name: name, detector: det})
 	}
 	return d, nil
+}
+
+// seedTags takes the selected tags found in the Collector's resource attributes
+// as the last known tags. The Supervisor copies reported attributes into the
+// Collector's resource, so these are the tags reported before a restart. They
+// are kept while tags can't be read, and dropped once they are really gone.
+func (d *cloudMetadataDetector) seedTags(resourceAttrs map[string]string) {
+	for detector, prefix := range map[string]string{"ec2": ec2TagPrefix, "azure": azureTagPrefix} {
+		for k, v := range resourceAttrs {
+			key, ok := strings.CutPrefix(k, prefix)
+			if !ok || !matchesAny(d.tagPatterns[prefix], key) {
+				continue
+			}
+			if d.lastKnown[detector] == nil {
+				d.lastKnown[detector] = map[string]string{}
+			}
+			d.lastKnown[detector][k] = v
+		}
+	}
+}
+
+// ownsAttribute reports whether key is a tag attribute of a configured
+// detector, so that any copy of it in the resource attributes may be stale.
+func (d *cloudMetadataDetector) ownsAttribute(key string) bool {
+	if d == nil {
+		return false
+	}
+	for prefix := range d.tagPatterns {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func compileRegexes(exprs []string) ([]*regexp.Regexp, error) {
@@ -217,6 +264,9 @@ wait:
 			warnErrs = append(warnErrs, fmt.Errorf("%s detector returned no attributes, its metadata is likely unavailable", nd.name))
 			maps.Copy(merged, last)
 			continue
+		case len(r.attrs) == 0:
+			debugErrs = append(debugErrs, fmt.Errorf("%s detector returned no attributes", nd.name))
+			continue
 		case nd.name == "ec2" && d.ec2TagsAvailable != nil && hasKeyWithPrefix(last, ec2TagPrefix) && !hasKeyWithPrefix(r.attrs, ec2TagPrefix):
 			if err := d.checkEC2Tags(ctx); err != nil {
 				warnErrs = append(warnErrs, fmt.Errorf("ec2 detector returned no tags and instance metadata tags can't be read, keeping the last known tags: %w", err))
@@ -227,6 +277,7 @@ wait:
 				}
 			}
 		}
+		d.detected = true
 		d.lastKnown[nd.name] = r.attrs
 		maps.Copy(merged, r.attrs)
 	}
@@ -275,16 +326,21 @@ func (o *opampAgent) detectCloudMetadata(ctx context.Context) (map[string]string
 }
 
 // runCloudMetadataRefresh periodically re-detects cloud metadata and sends an
-// updated agent description when it changes. It returns when ctx is done.
+// updated agent description when it changes. Until something is detected for the
+// first time, it retries sooner. It returns when ctx is done.
 func (o *opampAgent) runCloudMetadataRefresh(ctx context.Context) {
 	defer o.cloudMetadataWg.Done()
-	ticker := time.NewTicker(o.cloudMetadata.refreshInterval)
-	defer ticker.Stop()
+	retryInterval := cloudMetadataInitialRetryInterval
 	for {
+		interval := o.cloudMetadata.refreshInterval
+		if !o.cloudMetadata.detected && retryInterval < interval {
+			interval = retryInterval
+			retryInterval *= 2
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-time.After(interval):
 			attrs, changed := o.detectCloudMetadata(ctx)
 			if !changed {
 				continue

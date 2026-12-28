@@ -10,8 +10,7 @@ component: extension/opamp
 note: Add `agent_description::cloud_metadata` to report cloud environment metadata and selected instance tags as non-identifying attributes, refreshed at runtime.
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
-# TODO: set to the PR number once the PR is opened (tracked internally in CX-71480).
-issues: []
+issues: [59]
 
 # (Optional) One or more lines of additional information to render under the main note.
 # These lines will be padded with 2 spaces and then inserted directly into the document.

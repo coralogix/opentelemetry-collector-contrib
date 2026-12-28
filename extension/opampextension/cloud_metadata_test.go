@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/open-telemetry/opamp-go/client"
@@ -171,6 +172,7 @@ func TestCloudMetadataDetectEmptyResultOnOtherPlatformsIsFine(t *testing.T) {
 	d := newTestDetector(namedDetector{"azure", &fakeDetector{}})
 	attrs, problems := d.detect(t.Context())
 	require.NoError(t, problems.warn)
+	assert.ErrorContains(t, problems.debug, "azure detector returned no attributes")
 	assert.Empty(t, attrs)
 }
 
@@ -380,6 +382,86 @@ func TestCreateAgentDescriptionCloudMetadataPrecedence(t *testing.T) {
 	assert.Equal(t, hostname, got["host.name"], "built-in attributes are not replaced")
 	assert.Equal(t, runtime.GOOS, got["os.type"], "built-in attributes are not replaced")
 	assert.Equal(t, "eu-west-1", got["cloud.region"])
+}
+
+func TestCloudMetadataTagsFromResourceAttributes(t *testing.T) {
+	newAgent := func(t *testing.T, ec2 resource.Detector, tagsErr error) *opampAgent {
+		o, _ := newTestAgent(t, func(cfg *Config) {
+			cfg.AgentDescription.IncludeResourceAttributes = true
+			cfg.AgentDescription.CloudMetadata = &CloudMetadata{
+				Detectors: []string{"ec2"},
+				EC2:       TagsMetadata{Tags: []string{"^Environment$"}},
+			}
+		}, map[string]string{
+			// Copies the Supervisor made of previously reported attributes.
+			"ec2.tag.Environment": "staging",
+			"ec2.tag.Deselected":  "x",
+			"custom":              "kept",
+		})
+		o.cloudMetadata.detectors = []namedDetector{{"ec2", ec2}}
+		o.cloudMetadata.ec2TagsAvailable = func(context.Context) error { return tagsErr }
+		return o
+	}
+	report := func(t *testing.T, o *opampAgent) map[string]string {
+		attrs, _ := o.detectCloudMetadata(t.Context())
+		require.NoError(t, o.setCloudAttributes(attrs))
+		got := nonIdentifying(o.agentDescription)
+		assert.Equal(t, "kept", got["custom"])
+		assert.NotContains(t, got, "ec2.tag.Deselected")
+		return got
+	}
+	noTags := map[string]string{"cloud.region": "eu-west-1"}
+
+	t.Run("removed tag is dropped", func(t *testing.T) {
+		assert.NotContains(t, report(t, newAgent(t, &fakeDetector{attrs: noTags}, nil)), "ec2.tag.Environment")
+	})
+	t.Run("kept while tag access is off", func(t *testing.T) {
+		got := report(t, newAgent(t, &fakeDetector{attrs: noTags}, errors.New("404 not found")))
+		assert.Equal(t, "staging", got["ec2.tag.Environment"])
+	})
+	t.Run("kept during an outage, dropped after it", func(t *testing.T) {
+		ec2 := &fakeDetector{}
+		o := newAgent(t, ec2, nil)
+		assert.Equal(t, "staging", report(t, o)["ec2.tag.Environment"])
+		assert.False(t, o.cloudMetadata.detected, "seeded tags don't count as detected")
+		ec2.set(noTags, nil)
+		assert.NotContains(t, report(t, o), "ec2.tag.Environment")
+	})
+}
+
+func TestCloudMetadataRetriesSoonerUntilDetected(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ec2 := &fakeDetector{}
+		o, stub := newTestAgent(t, nil, nil)
+		o.cloudMetadata = newTestDetector(namedDetector{"ec2", ec2})
+		o.cloudMetadata.refreshInterval = 5 * time.Minute
+
+		ctx, cancel := context.WithCancel(t.Context())
+		o.cloudMetadataWg.Add(1)
+		go o.runCloudMetadataRefresh(ctx)
+
+		// First retry after 10s finds nothing, the second one 20s later does.
+		time.Sleep(11 * time.Second)
+		synctest.Wait()
+		assert.Nil(t, stub.lastDescription())
+		ec2.set(map[string]string{"cloud.region": "eu-west-1"}, nil)
+		time.Sleep(20 * time.Second)
+		synctest.Wait()
+		require.NotNil(t, stub.lastDescription())
+		assert.Equal(t, "eu-west-1", nonIdentifying(stub.lastDescription())["cloud.region"])
+
+		// From then on, the refresh interval applies.
+		ec2.set(map[string]string{"cloud.region": "eu-west-2"}, nil)
+		time.Sleep(4 * time.Minute)
+		synctest.Wait()
+		assert.Equal(t, "eu-west-1", nonIdentifying(stub.lastDescription())["cloud.region"])
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		assert.Equal(t, "eu-west-2", nonIdentifying(stub.lastDescription())["cloud.region"])
+
+		cancel()
+		o.cloudMetadataWg.Wait()
+	})
 }
 
 func TestCloudMetadataValidate(t *testing.T) {
