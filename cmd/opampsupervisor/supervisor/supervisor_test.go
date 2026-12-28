@@ -1346,6 +1346,58 @@ func TestComposeExtraTelemetryConfigUsesDeclarativeResourceAttributes(t *testing
 	}
 }
 
+func TestComposeExtraTelemetryConfigEscapesResourceAttributes(t *testing.T) {
+	t.Setenv("ESCAPING_TEST_SECRET", "secret")
+
+	for _, value := range []string{
+		"plain",
+		"",
+		"123",
+		`say "hi"`,
+		`CORP\user`,
+		"a: b # c",
+		"line1\nline2\ttab",
+		"<ünïcödé> & 🚀",
+		"cost $5 $$ $",
+		"${env:ESCAPING_TEST_SECRET}",
+		"$${env:ESCAPING_TEST_SECRET}",
+		"${unclosed",
+	} {
+		t.Run(value, func(t *testing.T) {
+			// Attribute names can be free text too, e.g. instance tag keys.
+			name := "ec2.tag." + value
+			agentDesc := &atomic.Value{}
+			agentDesc.Store(&protobufs.AgentDescription{
+				NonIdentifyingAttributes: []*protobufs.KeyValue{{
+					Key:   name,
+					Value: &protobufs.AnyValue{Value: &protobufs.AnyValue_StringValue{StringValue: value}},
+				}},
+			})
+			s := Supervisor{telemetrySettings: newNopTelemetrySettings(), agentDescription: agentDesc}
+			require.NoError(t, s.createTemplates())
+
+			// Write the config like the Supervisor does and load it like the Collector does.
+			conf, err := config.NewConfFromYAML(s.composeExtraTelemetryConfig())
+			require.NoError(t, err)
+			merged, err := config.MarshalConfToYAML(conf)
+			require.NoError(t, err)
+			path := filepath.Join(t.TempDir(), "effective.yaml")
+			require.NoError(t, os.WriteFile(path, merged, 0o600))
+			resolver, err := confmap.NewResolver(confmap.ResolverSettings{
+				URIs:              []string{"file:" + path},
+				ProviderFactories: []confmap.ProviderFactory{fileprovider.NewFactory(), envprovider.NewFactory()},
+				DefaultScheme:     "env",
+			})
+			require.NoError(t, err)
+			resolved, err := resolver.Resolve(t.Context())
+			require.NoError(t, err)
+
+			assert.Equal(t, []any{map[string]any{"name": name, "value": value}},
+				resolved.Get("service::telemetry::resource::attributes"))
+		})
+	}
+}
+
 func TestComposeExtraTelemetryConfigTemplateError(t *testing.T) {
 	agentDesc := &atomic.Value{}
 	agentDesc.Store(&protobufs.AgentDescription{})
